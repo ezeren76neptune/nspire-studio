@@ -141,6 +141,10 @@ main { flex: 1; min-height: 0; display: flex; }
 .drop.over { border-color: var(--accent); background: var(--accent-soft); }
 .drop img { max-width: 100%; max-height: 140px; display: block; margin: 0 auto 6px; }
 .fn-row { display: grid; grid-template-columns: 34px 1fr 30px; gap: 6px; align-items: center; }
+.svars { display: grid; gap: 4px; margin-bottom: 8px; }
+.svar { display: grid; grid-template-columns: 70px 64px 52px 1fr 86px 20px 26px; gap: 4px; align-items: center; }
+.svar input:not([type=checkbox]) { width: 100%; min-width: 0; }
+.svar.head span { font-size: 11px; color: var(--muted); }
 .fn-row input[type=color] { width: 34px; height: 30px; padding: 2px; }
 .fn-row .lbl { font: 13px ui-monospace, monospace; color: var(--muted); }
 .note { font-size: 12px; color: var(--muted); }

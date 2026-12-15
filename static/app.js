@@ -61,10 +61,14 @@ const DEFAULTS = {
   graph: () => ({ fns: [{ expr: 'x^2', color: '#1060d0' }], xmin: -10, xmax: 10, ymin: -10, ymax: 10, gx: 1, gy: 1, grid: true, h: 120 }),
   input: () => ({ label: 'Mass', var: 'm', value: '1', unit: 'kg' }),
   output: () => ({ label: 'Result', expr: 'm*9.81', var: '', unit: '', digits: '3', exact: false }),
+  solver: () => ({ eq: 'f=ff/w', digits: 4, vars: [
+    { name: 'f', sym: 'f', unit: '', note: 'friction coefficient', value: '', pos: true },
+    { name: 'ff', sym: 'F', unit: 'N', note: 'friction force', value: '2', pos: true },
+    { name: 'w', sym: 'W', unit: 'N', note: 'normal load', value: '10', pos: true }] }),
   divider: () => ({}),
   spacer: () => ({ h: 8 }),
 };
-const TYPE_NAMES = { heading: 'Heading', text: 'Text', equation: 'Equation', image: 'Image', graph: 'Graph', input: 'Input', output: 'Output', divider: 'Divider', spacer: 'Space' };
+const TYPE_NAMES = { heading: 'Heading', text: 'Text', equation: 'Equation', image: 'Image', graph: 'Graph', input: 'Input', output: 'Output', solver: 'Fill-in eq.', divider: 'Divider', spacer: 'Space' };
 
 function newItem(type) { return { id: uid(), type, ...DEFAULTS[type]() }; }
 
@@ -111,17 +115,30 @@ let projects = [];
 function tiToJs(expr) {
   return String(expr ?? '')
     .replace(/π/g, 'pi').replace(/√/g, 'sqrt').replace(/·|×/g, '*').replace(/÷/g, '/')
-    .replace(/−/g, '-').replace(/ℯ/g, 'e').replace(/\*\*/g, '^');
+    .replace(/−/g, '-').replace(/ℯ/g, 'e').replace(/[ᴇ\uF000]/g, 'e').replace(/\*\*/g, '^')
+    .replace(/\{/g, '[').replace(/\}/g, ']')
+    .replace(/≤/g, '<=').replace(/≥/g, '>=').replace(/≠/g, '!=').replace(/([^<>!=])=(?!=)/g, '$1==')
+    .replace(/\^/g, ' .^ ');   // TI powers act on each list element
 }
+const each = (x, f) => (typeof x === 'number' ? f(x) : window.math.map(x, f));   // lists act per element, like TI
 function mathScope(deg) {
   const r = deg ? Math.PI / 180 : 1;
   return {
-    ln: x => Math.log(x),
-    log: (x, b) => b === undefined ? Math.log10(x) : Math.log(x) / Math.log(b),
+    ln: x => each(x, Math.log),
+    log: (x, b) => each(x, v => (b === undefined ? Math.log10(v) : Math.log(v) / Math.log(b))),
     sin: x => Math.sin(x * r), cos: x => Math.cos(x * r), tan: x => Math.tan(x * r),
     arcsin: x => Math.asin(x) / r, arccos: x => Math.acos(x) / r, arctan: x => Math.atan(x) / r,
     asin: x => Math.asin(x) / r, acos: x => Math.acos(x) / r, atan: x => Math.atan(x) / r,
     approx: x => x, root: (x, n) => Math.pow(x, 1 / n),
+    dim: l => (Array.isArray(l) ? l.length : l.size()[0]), cumSum: l => window.math.cumsum(l),
+    when: (c, a, b) => (c ? a : b),
+    // nInt(f(x), x, a, b) where f is an input holding an expression in x (Simpson's rule)
+    nInt: (f, _x, a, b) => {
+      const c = compile(String(f)), n = 400, hh = (b - a) / n;
+      let s = 0;
+      for (let k = 0; k <= n; k++) s += (k === 0 || k === n ? 1 : k % 2 ? 4 : 2) * c.evaluate({ ...mathScope(deg), x: a + k * hh });
+      return s * hh / 3;
+    },
   };
 }
 const compiled = new Map();
@@ -136,11 +153,13 @@ function evalNum(expr, scope) {
   const c = compile(expr);
   if (c instanceof Error) throw c;
   let v = c.evaluate(scope);
+  if (Array.isArray(v) || (v && typeof v.toArray === 'function')) return v;   // a list
   if (v && typeof v === 'object' && 're' in v) { if (Math.abs(v.im) > 1e-12) throw new Error('complex'); v = v.re; }
   if (typeof v !== 'number') v = Number(v);
   return v;
 }
 function fmtNum(v, digits) {
+  if (Array.isArray(v) || (v && typeof v.toArray === 'function')) return '{' + (v.toArray ? v.toArray() : v).flat().map(x => fmtNum(x, digits)).join(',') + '}';
   if (!isFinite(v)) return 'undef';
   if (digits !== '' && digits != null && !isNaN(parseInt(digits))) {
     const d = parseInt(digits);
@@ -238,7 +257,7 @@ function mathReady() {
 /* ------------------------------------------------------------ viewer (simulated calculator) */
 const screen = $('#screen');
 const sg = screen.getContext('2d');
-const sim = { tab: 0, scroll: [], focus: null, values: {}, layout: [], contentH: [], results: {}, graphs: {} };
+const sim = { tab: 0, scroll: [], focus: null, values: {}, layout: [], contentH: [], results: {}, graphs: {}, solved: {} };
 let zoom = 2;
 let hoverItem = null;
 
@@ -287,6 +306,11 @@ function itemHeight(e, entry) {
     }
     case 'graph': return +e.h || 120;
     case 'input': case 'output': return font('r', 10) + 4;
+    case 'solver': {
+      entry.rh = font('r', 9) + 1;
+      entry.lw = Math.max(0, ...e.vars.map(v => sw(v.sym || v.name))) + 5;
+      return (e.vars.length + 1) * entry.rh + 2;
+    }
     case 'divider': return 5;
     case 'spacer': return +e.h || 8;
   }
@@ -306,13 +330,20 @@ function measure(t) {
 
 function recompute() {
   const deg = doc.angle === 'deg';
-  const scope = mathScope(deg);
+  const scope = { ...mathScope(deg), x: 0 };   // x: the free variable of nInt / graphs
   sim.results = {}; sim.graphs = {};
   for (const tab of doc.tabs) for (const e of tab.items) {
     if (e.type !== 'input' || !e.var.trim()) continue;
     const v = simValue(e);
     if (v === '' || v == null) continue;
-    try { scope[e.var.trim()] = evalNum(v, scope); } catch { /* left undefined */ }
+    try {
+      if (e.list) {
+        const c = compile(/^\s*\{/.test(v) ? v : '{' + v + '}');
+        if (c instanceof Error) throw c;
+        scope[e.var.trim()] = c.evaluate(scope);
+      } else if (/(^|[^A-Za-z0-9_])x([^A-Za-z0-9_(]|$)/.test(v)) scope[e.var.trim()] = String(v);   // an expression in x, for nInt
+      else scope[e.var.trim()] = evalNum(v, scope);
+    } catch { scope[e.var.trim()] = String(v); }
   }
   for (const tab of doc.tabs) for (const e of tab.items) {
     if (e.type !== 'output') continue;
@@ -323,6 +354,70 @@ function recompute() {
     } catch (err) { sim.results[e.id] = '? error'; }
   }
   sim.scope = scope;
+}
+
+/* fillable equations: the box left empty is solved for. The calculator uses its CAS
+   (solve / nSolve); the preview searches each power of ten for a sign change. */
+function splitEq(eq) {
+  let d = 0;
+  for (let i = 0; i < eq.length; i++) {
+    const c = eq[i];
+    if ('([{'.includes(c)) d++;
+    else if (')]}'.includes(c)) d--;
+    else if (c === '=' && !d && !'<>≠!'.includes(eq[i - 1] || '') && eq[i + 1] !== '=') return [eq.slice(0, i), eq.slice(i + 1)];
+  }
+  return null;
+}
+function fmtSig(v, d = 4) {      // like Lua's %.<d>g, with the calculator's ᴇ
+  if (v === 0) return '0';
+  const exp = Math.floor(Math.log10(Math.abs(+v.toPrecision(d))));
+  if (exp < -4 || exp >= d) return (v / Math.pow(10, exp)).toPrecision(d).replace(/\.?0+$/, '') + 'ᴇ' + exp;
+  return String(+v.toPrecision(d));
+}
+const solverKey = (e, k) => `${e.id}#${k}`;
+function solverValue(e, k) { const id = solverKey(e, k); return id in sim.values ? sim.values[id] : e.vars[k].value; }
+function solvePreview(e) {
+  const vals = e.vars.map((v, k) => String(solverValue(e, k) ?? ''));
+  const blanks = vals.map((v, k) => (v.trim() ? -1 : k)).filter(k => k >= 0);
+  if (!blanks.length) return { msg: 'Clear the box to solve for' };
+  if (blanks.length > 1) return { msg: `Fill all boxes but one (${blanks.length} empty)` };
+  const sides = splitEq(e.eq || '');
+  if (!sides) return { msg: 'The equation needs an "="' };
+  const tgt = e.vars[blanks[0]];
+  const scope = mathScope(doc.angle === 'deg');
+  try { e.vars.forEach((v, k) => { if (v !== tgt) scope[v.name] = evalNum(vals[k], scope); }); } catch { return { msg: 'A box has an invalid number' }; }
+  const L = compile(sides[0]), R = compile(sides[1]);
+  if (L instanceof Error || R instanceof Error) return { msg: 'Equation error: ' + (L.message || R.message) };
+  const f = x => { scope[tgt.name] = x; try { const v = L.evaluate(scope) - R.evaluate(scope); return isFinite(v) ? v : NaN; } catch { return NaN; } };
+  const roots = [];
+  for (const sign of tgt.pos === false ? [1, -1] : [1]) {
+    let px = NaN, pv = NaN;
+    for (let k = -15; k <= 15; k += 0.25) {
+      const x = sign * Math.pow(10, k), v = f(x);
+      if (v === 0) roots.push(x);
+      else if (!isNaN(v) && !isNaN(pv) && (v < 0) !== (pv < 0)) {
+        let a = px, b = x, fa = pv;
+        for (let it = 0; it < 200; it++) {
+          const m = (a + b) / 2, fm = f(m);
+          if (isNaN(fm)) break;
+          if ((fm < 0) === (fa < 0)) { a = m; fa = fm; } else b = m;
+        }
+        const r = (a + b) / 2;
+        if (Math.abs(f(r)) <= Math.min(Math.abs(v), Math.abs(pv))) roots.push(r);   // not a pole
+      }
+      px = x; pv = v;
+    }
+  }
+  if (!roots.length) return { msg: 'No solution' };
+  return { var: tgt, text: roots.slice(0, 3).map(r => fmtSig(r, +e.digits || 4)).join(' or ') };
+}
+function solverResult(e) {
+  const key = JSON.stringify([e.eq, e.digits, doc.angle, e.vars, e.vars.map((v, k) => solverValue(e, k))]);
+  const c = sim.solved[e.id];
+  if (c && c.key === key) return c.res;
+  const res = solvePreview(e);
+  sim.solved[e.id] = { key, res };
+  return res;
 }
 
 function graphPoints(e) {
@@ -373,6 +468,51 @@ function drawField(e, x, y, w, hh, value, focused, isOut) {
     sg.strokeStyle = doc.theme.fg; sg.beginPath(); sg.moveTo(cx, y + 3); sg.lineTo(cx, y + hh - 4); sg.stroke();
   }
   if (unit) { font('r', 10); sg.fillStyle = doc.theme.fg; sg.fillText(unit, bx + bw + 4, ty); }
+}
+
+function fitRight(s, w) {
+  if (sw(s) <= w) return s;
+  while (s.length && sw(s + '…') > w) s = s.slice(0, -1);
+  return s + '…';
+}
+function drawSolver(e, en, x, y, w) {
+  const rh = en.rh, ix = x + 3, bx = ix + en.lw;
+  const bw = Math.min(112, Math.floor((w - 6 - en.lw) * 0.5));
+  const off = Math.floor((LINE_H[9] - FONT_PX[9]) / 2);
+  sg.strokeStyle = '#c8d3e2'; sg.strokeRect(x + .5, y + .5, w - 1, en.h - 1);
+  e.vars.forEach((v, k) => {
+    const ry = y + 1 + k * rh, focused = sim.focus === solverKey(e, k);
+    font('r', 9); sg.fillStyle = doc.theme.fg;
+    sg.fillText(v.sym || v.name, ix, ry + off);
+    sg.fillStyle = '#fff'; sg.fillRect(bx, ry + 1, bw, rh - 2);
+    sg.strokeStyle = focused ? doc.theme.accent : '#909090';
+    sg.lineWidth = focused ? 2 : 1;
+    sg.strokeRect(bx + (focused ? 1 : .5), ry + (focused ? 2 : 1.5), bw - (focused ? 2 : 1), rh - (focused ? 4 : 3));
+    sg.lineWidth = 1; sg.fillStyle = doc.theme.fg;
+    let val = String(solverValue(e, k) ?? '');
+    while (val.length > 1 && sw(val) > bw - 6) val = val.slice(1);
+    sg.fillText(val, bx + 3, ry + off);
+    if (focused && document.activeElement === screen && (Date.now() / 500 | 0) % 2 === 0) {
+      const cx = Math.round(bx + 3 + sw(val)) + .5;
+      sg.strokeStyle = doc.theme.fg; sg.beginPath(); sg.moveTo(cx, ry + 3); sg.lineTo(cx, ry + rh - 4); sg.stroke();
+    }
+    let tx = bx + bw + 4;
+    if (v.unit) { sg.fillText(v.unit, tx, ry + off); tx += sw(v.unit) + 5; }
+    if (v.note) {
+      font('r', 7); sg.fillStyle = '#5f6b7a';
+      sg.fillText(fitRight(v.note, x + w - 3 - tx), tx, ry + 2 + Math.floor((LINE_H[7] - FONT_PX[7]) / 2));
+    }
+  });
+  const ry = y + 1 + e.vars.length * rh;
+  sg.fillStyle = '#eef3fa'; sg.fillRect(x + 1, ry, w - 2, rh);
+  const r = solverResult(e);
+  if (r.var) {
+    font('b', 9); sg.fillStyle = doc.theme.accent;
+    sg.fillText(fitRight(`→ ${r.var.sym || r.var.name} = ${r.text}${r.var.unit ? ' ' + r.var.unit : ''}`, w - 6), ix, ry + off);
+  } else {
+    font('i', 9); sg.fillStyle = '#707070';
+    sg.fillText(fitRight(r.msg, w - 6), ix, ry + off);
+  }
 }
 
 function niceStep(span) {
@@ -496,6 +636,7 @@ function paint() {
       case 'graph': drawGraph(e, PAD, y, CW, en.h); break;
       case 'input': drawField(e, PAD, y, CW, en.h, simValue(e), sim.focus === e.id, false); break;
       case 'output': drawField(e, PAD, y, CW, en.h, sim.results[e.id] ?? '', false, true); break;
+      case 'solver': drawSolver(e, en, PAD, y, CW); break;
       case 'divider': sg.fillStyle = '#c0c0c0'; sg.fillRect(PAD, y + 2, CW, 1); break;
     }
     if (hoverItem === e.id) {
@@ -536,32 +677,45 @@ function setZoom(z) {
 }
 window.addEventListener('resize', () => setZoom(zoom));
 
-function simInputs() { return doc.tabs[sim.tab].items.filter(e => e.type === 'input'); }
+// Focusable fields in order: an input is "<id>", an equation box "<id>#<row>".
+function simInputs(t = sim.tab) {
+  return doc.tabs[t].items.flatMap(e => e.type === 'input' ? [e.id] : e.type === 'solver' ? e.vars.map((v, k) => solverKey(e, k)) : []);
+}
 function simSelectTab(t) {
   const n = doc.tabs.length;
   sim.tab = (t + n) % n;
-  const ins = simInputs();
-  sim.focus = ins[0]?.id || null;
+  sim.focus = simInputs()[0] || null;
   scheduleViewer();
 }
 function simMoveFocus(dir) {
   const ins = simInputs();
   if (!ins.length) return false;
-  let i = ins.findIndex(e => e.id === sim.focus);
+  let i = ins.indexOf(sim.focus);
   i = (i + dir + ins.length) % ins.length;
   if (i < 0) i = 0;
-  sim.focus = ins[i].id;
-  const en = sim.layout[sim.tab]?.find(l => l.id === sim.focus);
+  sim.focus = ins[i];
+  const [id, row] = sim.focus.split('#');
+  const en = sim.layout[sim.tab]?.find(l => l.id === id);
   if (en) {
+    let top = en.y, bot = en.y + en.h;
+    if (row != null) { top = en.y + 1 + row * en.rh; if (bot - top > viewH() - 2 * PAD) bot = top + en.rh; }
     let s = sim.scroll[sim.tab] || 0;
-    if (en.y < s) s = en.y - PAD;
-    if (en.y + en.h > s + viewH()) s = en.y + en.h - viewH() + PAD;
+    if (top < s) s = top - PAD;
+    if (bot > s + viewH()) s = bot - viewH() + PAD;
     sim.scroll[sim.tab] = s;
   }
   scheduleViewer();
   return true;
 }
-function simFocused() { return doc.tabs[sim.tab].items.find(e => e.id === sim.focus); }
+// what typing edits: { key in sim.values, current value }
+function simFocused() {
+  if (!sim.focus) return null;
+  const [id, row] = sim.focus.split('#');
+  const e = doc.tabs[sim.tab].items.find(x => x.id === id);
+  if (!e) return null;
+  if (row != null) return e.vars[row] ? { key: sim.focus, value: solverValue(e, +row) } : null;
+  return { key: id, value: simValue(e) };
+}
 
 screen.addEventListener('keydown', ev => {
   const k = ev.key;
@@ -572,9 +726,9 @@ screen.addEventListener('keydown', ev => {
   else if (k === 'ArrowDown') { sim.scroll[sim.tab] = (sim.scroll[sim.tab] || 0) + 20; scheduleViewer(); }
   else if (k === 'Tab') simMoveFocus(ev.shiftKey ? -1 : 1);
   else if (k === 'Enter') simMoveFocus(1);
-  else if (k === 'Backspace' && f) { sim.values[f.id] = String(simValue(f) ?? '').slice(0, -1); scheduleViewer(true); }
-  else if ((k === 'Delete' || k === 'Escape') && f) { sim.values[f.id] = ''; scheduleViewer(true); }
-  else if (k.length === 1 && !ev.ctrlKey && !ev.metaKey && f) { sim.values[f.id] = String(simValue(f) ?? '') + k; scheduleViewer(true); }
+  else if (k === 'Backspace' && f) { sim.values[f.key] = String(f.value ?? '').slice(0, -1); scheduleViewer(true); }
+  else if ((k === 'Delete' || k === 'Escape') && f) { sim.values[f.key] = ''; scheduleViewer(true); }
+  else if (k.length === 1 && !ev.ctrlKey && !ev.metaKey && f) { sim.values[f.key] = String(f.value ?? '') + k; scheduleViewer(true); }
   else return;
   ev.preventDefault();
 });
@@ -600,6 +754,10 @@ screen.addEventListener('mousedown', ev => {
   if (!en) return;
   const e = doc.tabs[sim.tab].items.find(i => i.id === en.id);
   if (e.type === 'input') sim.focus = e.id;
+  if (e.type === 'solver') {
+    const cy = y - TABH + (sim.scroll[sim.tab] || 0), row = Math.floor((cy - en.y - 1) / en.rh);
+    if (row >= 0 && row < e.vars.length) sim.focus = solverKey(e, row);
+  }
   if (editTab !== sim.tab) setEditTab(sim.tab, false);
   selectItem(e.id, true);
   scheduleViewer();
@@ -635,6 +793,18 @@ function updateFitNotes() {
       vars.set(v, true);
     }
   }));
+  doc.tabs.forEach(t => t.items.forEach(e => {
+    if (e.type !== 'solver') return;
+    const seen = new Map();
+    for (const v of e.vars) {
+      const n = v.name.trim();
+      if (!/^[A-Za-z_Ͱ-Ͽ][A-Za-z0-9_Ͱ-Ͽ]*$/.test(n)) { notes.push({ w: 1, t: `"${e.eq}" on "${t.name}": "${n}" isn't a valid calculator name.` }); continue; }
+      if (seen.has(n.toLowerCase())) notes.push({ w: 1, t: `"${e.eq}" on "${t.name}": "${seen.get(n.toLowerCase())}" and "${n}" are the same variable on the calculator.` });
+      seen.set(n.toLowerCase(), n);
+    }
+    const missing = eqNames(e.eq).filter(n => !seen.has(n.toLowerCase()));
+    if (missing.length) notes.push({ w: 1, t: `"${e.eq}" on "${t.name}" uses ${missing.join(', ')} with no box.` });
+  }));
   doc.tabs.forEach((t, i) => {
     if (!sim.layout[i]) measure(i);
     const pages = (sim.contentH[i] || 0) / viewH();
@@ -653,7 +823,7 @@ function markDirty(opts = {}) {
 
 function setEditTab(i, syncSim = true) {
   editTab = Math.max(0, Math.min(i, doc.tabs.length - 1));
-  if (syncSim) { sim.tab = editTab; const ins = simInputs(); sim.focus = ins[0]?.id || null; }
+  if (syncSim) { sim.tab = editTab; sim.focus = simInputs()[0] || null; }
   renderTabs(); renderItems(); scheduleViewer();
 }
 
@@ -706,6 +876,7 @@ function summary(e) {
     case 'graph': return e.fns.map(f => 'y=' + f.expr).join(',  ');
     case 'input': return `${e.label} → ${e.var} = ${e.value} ${e.unit}`;
     case 'output': return `${e.label} = ${e.expr}${e.var ? '  → ' + e.var : ''}`;
+    case 'solver': return e.eq;
     case 'spacer': return `${e.h} px`;
   }
   return '';
@@ -766,6 +937,7 @@ function bind(e, key, el, opts = {}) {
     e[key] = read();
     if (opts.onchange) opts.onchange();
     if (key === 'value' && e.type === 'input') delete sim.values[e.id];
+    if (key === 'eq') delete sim.solved[e.id];
     markDirty({ summary: true });
   });
   return el;
@@ -896,8 +1068,42 @@ function editorFor(e) {
     case 'input':
       return [h('div', { class: 'grid2' },
         fText(e, 'label', 'Label'), fText(e, 'var', 'Variable name', { class: 'mono', placeholder: 'm' }),
-        fText(e, 'value', 'Default value', { class: 'mono' }), fText(e, 'unit', 'Unit (shown after)')),
-        h('div', { class: 'note' }, 'On the calculator, press ', h('kbd', {}, 'tab'), ' to move between inputs and type a value. Outputs update instantly.')];
+        fText(e, 'value', 'Default value', { class: 'mono' }), fText(e, 'unit', 'Unit (shown after)'),
+        h('label', { class: 'chk' }, bind(e, 'list', h('input', { type: 'checkbox', checked: e.list })), 'List of numbers (type them with commas)')),
+        h('div', { class: 'note' }, 'On the calculator, press ', h('kbd', {}, 'tab'), ' to move between inputs and type a value. Outputs update when you stop typing. ',
+          'A list input becomes a calculator list, so outputs can use ', h('code', {}, 'mean( )'), ', ', h('code', {}, 'sum( )'), ', ', h('code', {}, 'dim( )'), ' on it.')];
+    case 'solver': {
+      const list = h('div', { class: 'svars' });
+      const draw = () => {
+        list.innerHTML = '';
+        list.append(h('div', { class: 'svar head' }, ['Variable', 'Label', 'Unit', 'What it is', 'Value', '>0', ''].map(t => h('span', { title: t === '>0' ? 'Only positive answers' : null }, t))));
+        e.vars.forEach((v, k) => {
+          const inp = (key, attrs = {}) => {
+            const el = h('input', { value: v[key] ?? '', ...attrs });
+            el.oninput = () => { v[key] = el.value; if (key === 'value') delete sim.values[solverKey(e, k)]; markDirty({ summary: true, recalc: false }); };
+            return el;
+          };
+          const pos = h('input', { type: 'checkbox', checked: v.pos !== false });
+          pos.onchange = () => { v.pos = pos.checked; markDirty({ recalc: false }); };
+          list.append(h('div', { class: 'svar' }, inp('name', { class: 'mono', placeholder: 'w' }), inp('sym', { placeholder: 'W' }),
+            inp('unit', { placeholder: 'N' }), inp('note', { placeholder: 'normal load' }), inp('value', { class: 'mono', placeholder: '(solve)' }), pos,
+            h('button', { class: 'btn small ghost', title: 'Remove', onclick: () => { e.vars.splice(k, 1); draw(); markDirty({ summary: true, recalc: false }); } }, '✕')));
+        });
+        list.append(h('div', { class: 'row' },
+          h('button', { class: 'btn small', onclick: () => { e.vars.push({ name: '', sym: '', unit: '', note: '', value: '', pos: true }); draw(); markDirty({ recalc: false }); } }, '+ Variable'),
+          h('button', { class: 'btn small', title: 'Add a row for each name in the equation that has none yet', onclick: () => {
+            const have = new Set(e.vars.map(v => v.name.toLowerCase()));
+            for (const n of eqNames(e.eq)) if (!have.has(n.toLowerCase())) { e.vars.push({ name: n, sym: n, unit: '', note: '', value: '', pos: true }); have.add(n.toLowerCase()); }
+            draw(); markDirty({ summary: true, recalc: false });
+          } }, 'Add from equation')));
+      };
+      draw();
+      return [fText(e, 'eq', 'Equation (calculator syntax)', { class: 'mono', placeholder: 'f=ff/w' }), list,
+        h('div', { class: 'grid2' }, fNum(e, 'digits', 'Significant digits', { min: 1, max: 12 })),
+        h('div', { class: 'note' }, 'On the calculator, fill every box except the one you want: it is solved for with ', h('code', {}, 'solve( )'),
+          ' (or ', h('code', {}, 'nSolve( )'), '). Tick ', h('b', {}, '>0'), ' to keep only positive answers. Variable names are what the equation uses ',
+          '(letters, digits, _; the calculator treats capitals as the same letter); Label is what the screen shows.')];
+    }
     case 'output':
       return [h('div', { class: 'grid2' },
         fText(e, 'label', 'Label'), fText(e, 'expr', 'Equation / expression', { class: 'mono', placeholder: 'm*acc' }),
@@ -911,6 +1117,16 @@ function editorFor(e) {
       return [fNum(e, 'h', 'Height (px)', { min: 1, max: 100 })];
   }
   return null;
+}
+
+const EQ_FUNCS = new Set(['sqrt', 'root', 'ln', 'log', 'abs', 'sin', 'cos', 'tan', 'arcsin', 'arccos', 'arctan', 'sinh', 'cosh', 'tanh',
+  'approx', 'when', 'mean', 'sum', 'dim', 'min', 'max', 'round', 'pi', 'e', 'π']);
+function eqNames(eq) {   // variable names in an equation, first use first
+  const out = [];
+  for (const m of String(eq || '').matchAll(/(?<![A-Za-z0-9_Ͱ-Ͽ.])[A-Za-z_Ͱ-Ͽ][A-Za-z0-9_Ͱ-Ͽ]*(?![A-Za-z0-9_Ͱ-Ͽ]|\s*\()/g)) {
+    if (!EQ_FUNCS.has(m[0]) && !out.includes(m[0])) out.push(m[0]);
+  }
+  return out;
 }
 
 async function shrinkForStorage(file) {
@@ -951,7 +1167,7 @@ function loadDocUI() {
   $('#sendName').placeholder = slug(doc.title);
   $('#docbarTitle').textContent = doc.title;
   $('#docbarMode').textContent = doc.angle === 'deg' ? 'DEG' : 'RAD';
-  sim.values = {}; sim.scroll = []; sim.tab = 0; sim.focus = null;
+  sim.values = {}; sim.scroll = []; sim.tab = 0; sim.focus = null; sim.solved = {};
   editTab = 0; selItem = null;
   rasterCache.clear();
   recompute(); renderTabs(); renderItems(); renderProjects();

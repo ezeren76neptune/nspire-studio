@@ -6,10 +6,13 @@ local W, H = 318, 212
 local TABH, PAD, SBW = 18, 4, 3
 local cur, scroll = 1, {}
 local layout, contentH = {}, {}
-local focus = nil          -- {tab, element index}
-local images = {}
+local focus = nil          -- {tab, element index[, solver row]}
+local images = {}          -- decoded images of the current tab
 local results = {}         -- output/graph cache, cleared when inputs change
 local dirty = true
+local typing = false       -- an input changed and the outputs wait for a pause in typing
+local solved, stale = {}, {}  -- fillable-equation results; stale while being typed into
+local jumpTo = nil         -- element to scroll to after a menu jump
 
 ----------------------------------------------------------------- helpers
 local function rgb(c, d)
@@ -108,11 +111,40 @@ local function inputs()
   for _, tab in ipairs(DOC.tabs) do
     for _, e in ipairs(tab.items) do
       if e.t == "in" and e.var ~= "" and e.value ~= nil and e.value ~= "" then
-        cons[#cons + 1] = e.var .. "=(" .. e.value .. ")"
+        local v = e.value
+        if e.list and not v:find("^%s*{") then v = "{" .. v .. "}" end
+        cons[#cons + 1] = { n = e.var:lower(), v = v }
       end
     end
   end
   return cons
+end
+
+-- variable names in an expression (the calculator ignores case)
+local function names(s)
+  local t = {}
+  for w in s:gmatch("[%a_\128-\255][%w_\128-\255]*") do t[w:lower()] = true end
+  return t
+end
+
+-- Only the constraints an expression uses (and those their values use):
+-- a "|" chain with every input in the document slows each evalStr call down.
+local function needed(expr, cons)
+  local want, used, out = names(expr), {}, {}
+  local grew = true
+  while grew do
+    grew = false
+    for i, c in ipairs(cons) do
+      if not used[i] and want[c.n] then
+        used[i], grew = true, true
+        for k in pairs(names(c.v)) do want[k] = true end
+      end
+    end
+  end
+  for i, c in ipairs(cons) do
+    if used[i] then out[#out + 1] = c.n .. "=(" .. c.v .. ")" end
+  end
+  return out
 end
 
 local function clean(s)
@@ -134,26 +166,28 @@ end
 local function toNum(s)
   if not s then return nil end
   s = clean(s)
+  s = s:gsub("\239\128\128", "e")        -- U+F000: the EE key's exponent sign (results use it too)
   s = s:gsub("\225\180\135", "e")        -- U+1D07 small capital E
   return tonumber(s)
 end
 
 local function recompute()
-  results = {}
+  results = { tab = cur }
   local cons = inputs()
-  -- outputs evaluate in document order; a named output feeds later ones
+  -- outputs evaluate in document order; a named output feeds later ones.
+  -- Unnamed outputs on other tabs can't affect this one, so they wait until shown.
   for ti, tab in ipairs(DOC.tabs) do
     for ei, e in ipairs(tab.items) do
-      if e.t == "out" then
+      if e.t == "out" and (ti == cur or (e.var and e.var ~= "")) then
         local expr = e.expr
         if not e.exact then expr = "approx(" .. expr .. ")" end
         if e.digits and e.digits >= 0 and not e.exact then
           expr = "round(" .. expr .. "," .. e.digits .. ")"
         end
-        local res, err = evalWith(expr, cons)
+        local res, err = evalWith(expr, needed(expr, cons))
         results[ti .. ":" .. ei] = res and clean(res) or ("? " .. (err or ""))
         if res and e.var and e.var ~= "" then
-          cons[#cons + 1] = e.var .. "=(" .. res .. ")"
+          cons[#cons + 1] = { n = e.var:lower(), v = clean(res) }
         end
       end
     end
@@ -169,7 +203,7 @@ local function graphData(key, e)
   local n = e.samples or 120
   local step = (e.xmax - e.xmin) / n
   for fi, f in ipairs(e.fns) do
-    local list = evalWith("seq(approx(" .. f.expr .. "),x," .. e.xmin .. "," .. e.xmax .. "," .. step .. ")", cons)
+    local list = evalWith("seq(approx(" .. f.expr .. "),x," .. e.xmin .. "," .. e.xmax .. "," .. step .. ")", needed(f.expr, cons))
     local pts = {}
     if list then
       local k = 0
@@ -181,6 +215,105 @@ local function graphData(key, e)
   end
   results[key] = data
   return data
+end
+
+----------------------------------------------------------------- fillable equations
+-- A "solve" element is an equation plus one box per variable. The box left
+-- empty is solved for with the calculator's own solve() (nSolve() as backup).
+local EE = "\239\128\128"        -- the calculator's exponent sign (U+F000, what the EE key types)
+
+local function blank(s) return s == nil or s:match("^%s*$") ~= nil end
+
+local function fmtSig(v, digits)
+  if v == 0 then return "0" end
+  local s = string.format("%." .. (digits or 4) .. "g", v)
+  local m, ex = s:match("^(.-)e([%+%-]%d+)$")
+  if m then s = m .. EE .. tostring(tonumber(ex)) end
+  return s
+end
+
+-- "x=2. or x=-2." / "2." -> {2, -2}; nil when the result isn't plain numbers
+local function solutions(res)
+  if not res then return nil end
+  if res == "false" then return {} end
+  local vals = {}
+  for part in (res .. " or "):gmatch("(.-) or ") do
+    local v = toNum(part:match("=%s*(.-)%s*$") or part)
+    if not v then return nil end
+    vals[#vals + 1] = v
+  end
+  return vals
+end
+
+local function solveFor(e)
+  local cons, tgt, nblank = {}, nil, 0
+  for _, v in ipairs(e.vars) do
+    if blank(v.value) then
+      nblank = nblank + 1; tgt = v
+    else
+      cons[#cons + 1] = v.n .. "=(" .. v.value .. ")"
+    end
+  end
+  if nblank == 0 then return { msg = "Clear the box to solve for" } end
+  if nblank > 1 then return { msg = "Fill all boxes but one (" .. nblank .. " empty)" } end
+  local base = table.concat(cons, " and ")
+  local function eval(expr, extra)
+    local c = base
+    if extra then c = (c ~= "" and (c .. " and ") or "") .. extra end
+    if c ~= "" then expr = expr .. "|" .. c end
+    local ok, res = pcall(math.evalStr, "approx(" .. expr .. ")")
+    if ok and res then return clean(res) end
+  end
+  -- nSolve from its default guess misses roots like 5E-5 or 2E11, so first look
+  -- for a sign change of lhs-rhs from one power of ten to the next.
+  local function bracketed(sign)
+    local prev, px
+    for k = -15, 15 do
+      local x = (sign < 0 and "-" or "") .. "10^(" .. k .. ")"
+      local v = toNum(eval("(" .. e.f .. ")", tgt.n .. "=(" .. x .. ")"))
+      if v and v == v then
+        if v == 0 then return eval(x) end
+        if prev and (prev < 0) ~= (v < 0) then
+          local lo, hi = px, x
+          if sign < 0 then lo, hi = x, px end
+          return eval("nSolve(" .. e.eq .. "," .. tgt.n .. "," .. lo .. "," .. hi .. ")")
+        end
+        prev, px = v, x
+      else
+        prev = nil
+      end
+    end
+  end
+  local tries = {
+    function() return eval("solve(" .. e.eq .. "," .. tgt.n .. ")", tgt.pos and (tgt.n .. ">0") or nil) end,
+    function() return bracketed(1) end,
+    function() return not tgt.pos and bracketed(-1) or nil end,
+    function() return tgt.pos and eval("solve(" .. e.eq .. "," .. tgt.n .. ")") or nil end,
+    function() return eval("nSolve(" .. e.eq .. "," .. tgt.n .. ")") end,
+  }
+  local last
+  for _, try in ipairs(tries) do
+    local res = try()
+    local vals = solutions(res)
+    if vals and #vals > 0 then
+      if tgt.pos then
+        local p = {}
+        for _, v in ipairs(vals) do if v > 0 then p[#p + 1] = v end end
+        if #p > 0 then vals = p end
+      end
+      local parts = {}
+      for i = 1, math.min(#vals, 3) do parts[i] = fmtSig(vals[i], e.digits) end
+      return { var = tgt, text = table.concat(parts, " or ") }
+    end
+    if res and res ~= "false" then last = res end
+  end
+  return { msg = "No solution" .. (last and (": " .. last) or "") }
+end
+
+local function solverResult(key, e)
+  if stale[key] then return { msg = "\226\128\166" } end
+  if not solved[key] then solved[key] = solveFor(e) end
+  return solved[key]
 end
 
 ----------------------------------------------------------------- layout
@@ -205,6 +338,13 @@ local function measure(gc, tabi)
     elseif e.t == "in" or e.t == "out" then
       font(gc, "r", 10)
       h = gc:getStringHeight("Ag") + 4
+    elseif e.t == "solve" then
+      font(gc, "r", 9)
+      entry.rh = gc:getStringHeight("Ag") + 1
+      local lw = 0
+      for _, v in ipairs(e.vars) do lw = math.max(lw, gc:getStringWidth(v.s)) end
+      entry.lw = lw + 5
+      h = (#e.vars + 1) * entry.rh + 2
     elseif e.t == "hr" then
       h = 5
     elseif e.t == "sp" then
@@ -364,10 +504,77 @@ local function drawField(gc, e, x, y, w, h, value, focused, isOut)
   end
 end
 
+-- Drop whole UTF-8 characters from the left / right until s fits in w.
+local function trimLeft(gc, s, w)
+  while #s > 1 and gc:getStringWidth(s) > w do
+    local k = 2
+    while k <= #s and s:byte(k) >= 128 and s:byte(k) < 192 do k = k + 1 end
+    s = s:sub(k)
+  end
+  return s
+end
+
+local function trimRight(gc, s, w)
+  if gc:getStringWidth(s) <= w then return s end
+  local ell = "\226\128\166"
+  while #s > 0 and gc:getStringWidth(s .. ell) > w do
+    local k = #s
+    while k > 1 and s:byte(k) >= 128 and s:byte(k) < 192 do k = k - 1 end
+    s = s:sub(1, k - 1)
+  end
+  return s .. ell
+end
+
+local function drawSolver(gc, key, i, e, en, x, y, w)
+  local rh, ix = en.rh, x + 3
+  local bx = ix + en.lw
+  local bw = math.min(112, math.floor((w - 6 - en.lw) * 0.5))
+  setc(gc, 0xC8D3E2); gc:drawRect(x, y, w - 1, en.h - 1)
+  for k, v in ipairs(e.vars) do
+    local ry = y + 1 + (k - 1) * rh
+    local f = focus and focus[1] == cur and focus[2] == i and focus[3] == k
+    font(gc, "r", 9); setc(gc, DOC.theme.fg)
+    gc:drawString(v.s, ix, ry, "top")
+    setc(gc, 0xFFFFFF); gc:fillRect(bx, ry + 1, bw, rh - 2)
+    if f then setc(gc, DOC.theme.accent) else setc(gc, 0x909090) end
+    gc:drawRect(bx, ry + 1, bw, rh - 3)
+    if f then gc:drawRect(bx + 1, ry + 2, bw - 2, rh - 5) end
+    setc(gc, DOC.theme.fg)
+    local val = trimLeft(gc, v.value or "", bw - 6)
+    gc:drawString(val, bx + 3, ry, "top")
+    if f then
+      local cx = bx + 3 + gc:getStringWidth(val)
+      gc:drawLine(cx, ry + 3, cx, ry + rh - 4)
+    end
+    local tx = bx + bw + 4
+    if v.u and v.u ~= "" then
+      gc:drawString(v.u, tx, ry, "top")
+      tx = tx + gc:getStringWidth(v.u) + 5
+    end
+    if v.note and v.note ~= "" then
+      font(gc, "r", 7); setc(gc, 0x5F6B7A)
+      gc:drawString(trimRight(gc, v.note, x + w - 3 - tx), tx, ry + 2, "top")
+    end
+  end
+  local ry = y + 1 + #e.vars * rh
+  setc(gc, 0xEEF3FA); gc:fillRect(x + 1, ry, w - 2, rh)
+  local r = solverResult(key, e)
+  if r.var then
+    font(gc, "b", 9); setc(gc, DOC.theme.accent)
+    local s = "\226\134\146 " .. r.var.s .. " = " .. r.text .. ((r.var.u or "") ~= "" and (" " .. r.var.u) or "")
+    gc:drawString(trimRight(gc, s, w - 6), ix, ry, "top")
+  else
+    font(gc, "i", 9); setc(gc, 0x707070)
+    gc:drawString(trimRight(gc, r.msg, w - 6), ix, ry, "top")
+  end
+end
+
 function on.paint(gc)
   W, H = platform.window:width(), platform.window:height()
-  if dirty then recompute() end
+  if (dirty and not typing) or results.tab ~= cur then recompute() end
   if not layout[cur] then measure(gc, cur) end
+  if jumpTo and layout[cur][jumpTo] then scroll[cur] = layout[cur][jumpTo].y - PAD end
+  jumpTo = nil
   clampScroll()
   setc(gc, DOC.theme.bg); gc:fillRect(0, 0, W, H)
   local items = DOC.tabs[cur].items
@@ -411,6 +618,8 @@ function on.paint(gc)
         drawField(gc, e, PAD, y, cw, en.h, e.value, f, false)
       elseif e.t == "out" then
         drawField(gc, e, PAD, y, cw, en.h, results[key] or "", false, true)
+      elseif e.t == "solve" then
+        drawSolver(gc, key, i, e, en, PAD, y, cw)
       elseif e.t == "hr" then
         setc(gc, 0xC0C0C0); gc:fillRect(PAD, y + 2, cw, 1)
       end
@@ -432,9 +641,16 @@ end
 ----------------------------------------------------------------- input
 local function refresh() platform.window:invalidate() end
 
+-- Fields that take typing, in order: {element} for inputs, {element, row} for equation boxes.
 local function inputList(t)
   local l = {}
-  for i, e in ipairs(DOC.tabs[t].items) do if e.t == "in" then l[#l + 1] = i end end
+  for i, e in ipairs(DOC.tabs[t].items) do
+    if e.t == "in" then
+      l[#l + 1] = { i }
+    elseif e.t == "solve" then
+      for k = 1, #e.vars do l[#l + 1] = { i, k } end
+    end
+  end
   return l
 end
 
@@ -442,17 +658,39 @@ local function ensureVisible()
   if not focus or not layout[cur] then return end
   local en = layout[cur][focus[2]]
   if not en then return end
+  local top, bot = en.y, en.y + en.h
+  if focus[3] then
+    -- the row being typed in, and the answer row under it if both fit
+    top = en.y + 1 + (focus[3] - 1) * en.rh
+    if bot - top > viewH() - 2 * PAD then bot = top + en.rh end
+  end
   local s = scroll[cur] or 0
-  if en.y < s then s = en.y - PAD end
-  if en.y + en.h > s + viewH() then s = en.y + en.h - viewH() + PAD end
+  if top < s then s = top - PAD end
+  if bot > s + viewH() then s = bot - viewH() + PAD end
   scroll[cur] = s
+end
+
+local function focusFrom(t, i)
+  local l = inputList(t)
+  for _, f in ipairs(l) do
+    if f[1] >= i then return { t, f[1], f[2] } end
+  end
+  return l[1] and { t, l[1][1], l[1][2] } or nil
 end
 
 local function selectTab(t)
   if t < 1 or t > #DOC.tabs then return end
+  if t ~= cur then images = {} end
   cur = t
-  local l = inputList(cur)
-  focus = l[1] and { cur, l[1] } or nil
+  focus = focusFrom(t, 1)
+  refresh()
+end
+
+local function jump(t, i)
+  if t ~= cur then images = {} end
+  cur = t
+  focus = focusFrom(t, i)
+  jumpTo = i
   refresh()
 end
 
@@ -461,23 +699,42 @@ local function moveFocus(dir)
   if #l == 0 then return false end
   local idx = 0
   if focus and focus[1] == cur then
-    for k, v in ipairs(l) do if v == focus[2] then idx = k end end
+    for k, v in ipairs(l) do if v[1] == focus[2] and v[2] == focus[3] then idx = k end end
   end
   idx = idx + dir
   if idx < 1 then idx = #l elseif idx > #l then idx = 1 end
-  focus = { cur, l[idx] }
+  focus = { cur, l[idx][1], l[idx][2] }
   ensureVisible()
   refresh()
   return true
 end
 
+-- The table whose .value is being typed into, plus the element key for equation boxes.
 local function focused()
-  if focus and focus[1] == cur then return DOC.tabs[cur].items[focus[2]] end
+  if not (focus and focus[1] == cur) then return nil end
+  local e = DOC.tabs[cur].items[focus[2]]
+  if e and focus[3] then return e.vars[focus[3]], cur .. ":" .. focus[2] end
+  return e
 end
 
 local function changed()
-  dirty = true
-  results = {}
+  local _, skey = focused()
+  if skey then
+    solved[skey] = nil
+    stale[skey] = true
+  else
+    dirty = true
+    typing = true
+  end
+  -- recompute once typing pauses: the CAS is slow enough to lag every keypress
+  timer.start(0.35)
+  refresh()
+end
+
+function on.timer()
+  timer.stop()
+  typing = false
+  stale = {}
   refresh()
 end
 
@@ -521,8 +778,15 @@ function on.mouseDown(x, y)
   if not layout[cur] then return end
   local cy = y - TABH + (scroll[cur] or 0)
   for i, en in ipairs(layout[cur]) do
-    if cy >= en.y and cy < en.y + en.h and DOC.tabs[cur].items[i].t == "in" then
-      focus = { cur, i }; refresh(); return
+    local e = DOC.tabs[cur].items[i]
+    if cy >= en.y and cy < en.y + en.h then
+      if e.t == "in" then
+        focus = { cur, i }; refresh()
+      elseif e.t == "solve" then
+        local k = math.floor((cy - en.y - 1) / en.rh) + 1
+        if k >= 1 and k <= #e.vars then focus = { cur, i, k }; refresh() end
+      end
+      return
     end
   end
 end
@@ -538,6 +802,9 @@ function on.save()
   for ti, tab in ipairs(DOC.tabs) do
     for ei, e in ipairs(tab.items) do
       if e.t == "in" then vals[ti .. ":" .. ei .. ":" .. e.var] = e.value end
+      if e.t == "solve" then
+        for k, v in ipairs(e.vars) do vals[ti .. ":" .. ei .. ":" .. k .. ":" .. v.n] = v.value end
+      end
     end
   end
   return { v = vals, id = DOC.id, tab = cur }
@@ -549,14 +816,42 @@ function on.restore(state)
     for ei, e in ipairs(tab.items) do
       local v = state.v and state.v[ti .. ":" .. ei .. ":" .. (e.var or "")]
       if e.t == "in" and v ~= nil then e.value = v end
+      if e.t == "solve" and state.v then
+        for k, sv in ipairs(e.vars) do
+          local r = state.v[ti .. ":" .. ei .. ":" .. k .. ":" .. sv.n]
+          if r ~= nil then sv.value = r end
+        end
+      end
     end
   end
   if state.tab and DOC.tabs[state.tab] then cur = state.tab end
+  focus = focusFrom(cur, 1)
+  solved = {}
   dirty = true
 end
 
-if DOC.angle == "deg" then
-  pcall(math.setEvalSettings, { { "Angle", "Degree" } })
+-- menu key: jump to any tab or heading
+local function buildMenu()
+  if not toolpalette then return end
+  local menu = {}
+  for ti, tab in ipairs(DOC.tabs) do
+    local sub = { tab.name }
+    local first = tab.items[1]
+    if not first or first.t ~= "h" then sub[2] = { "Top of " .. tab.name, function() jump(ti, 1) end } end
+    for ei, e in ipairs(tab.items) do
+      if e.t == "h" and e.text ~= "" then
+        local name = e.text
+        if #name > 40 then name = name:sub(1, 38) .. "\226\128\166" end
+        sub[#sub + 1] = { name, function() jump(ti, ei) end }
+      end
+    end
+    menu[#menu + 1] = sub
+  end
+  pcall(toolpalette.register, menu)
 end
+
+-- always set it: a new document otherwise inherits the calculator's default (often Degree)
+pcall(math.setEvalSettings, { { "Angle", DOC.angle == "deg" and "Degree" or "Radian" } })
 for i = 1, #DOC.tabs do scroll[i] = 0 end
+buildMenu()
 selectTab(1)

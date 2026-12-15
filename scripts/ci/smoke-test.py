@@ -8,7 +8,9 @@ from PySide6.QtSvg import QSvgRenderer  # noqa: F401
 doc = {"title": "t", "tabs": [{"name": "A", "items": [
     {"type": "heading", "text": "Hi"},
     {"type": "input", "label": "a", "var": "a", "value": "2"},
-    {"type": "output", "label": "b", "expr": "a*2"}]}]}
+    {"type": "output", "label": "b", "expr": "a*2"},
+    {"type": "solver", "eq": "f=ff/w", "vars": [
+        {"name": "f", "value": ""}, {"name": "ff", "value": "2"}, {"name": "w", "value": "10"}]}]}]}
 data = builder.build_tns(doc)
 assert data[:6] == b"*TIMLP", data[:16]
 print("calc detect:", calc.detect_usb(), "| tns bytes:", len(data))

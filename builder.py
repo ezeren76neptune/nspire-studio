@@ -118,6 +118,19 @@ def ti_expr(s):
     return s
 
 
+def residual(eq):
+    """'lhs=rhs' -> '(lhs)-(rhs)', splitting at the '=' outside any brackets; None if there is none."""
+    depth = 0
+    for i, ch in enumerate(eq):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "=" and depth == 0 and eq[i - 1:i] not in ("<", ">", "≠") and eq[i + 1:i + 2] != "=":
+            return f"({eq[:i]})-({eq[i + 1:]})"
+    return None
+
+
 def num(v, d):
     try:
         return float(v)
@@ -174,7 +187,18 @@ def convert(doc):
                               "yauto": bool(e.get("yauto", False))})
             elif t == "input":
                 items.append({"t": "in", "label": e.get("label", ""), "var": e.get("var", "").strip(),
-                              "value": e.get("value", ""), "unit": e.get("unit", "")})
+                              "value": e.get("value", ""), "unit": e.get("unit", ""),
+                              "list": bool(e.get("list", False))})
+            elif t == "solver":
+                eq = ti_expr(e.get("eq"))
+                vs = [{"n": v["name"].strip(), "s": v.get("sym") or v["name"].strip(),
+                       "u": v.get("unit", ""), "note": v.get("note", ""),
+                       "value": str(v.get("value", "")), "pos": bool(v.get("pos", True))}
+                      for v in e.get("vars", []) if (v.get("name") or "").strip()]
+                f = residual(eq)
+                if not f or not vs:
+                    raise BuildError(f'A fillable equation on "{tab.get("name")}" needs an equation with "=" and variables')
+                items.append({"t": "solve", "eq": eq, "f": f, "vars": vs, "digits": int(e.get("digits") or 4)})
             elif t == "output":
                 items.append({"t": "out", "label": e.get("label", ""), "expr": ti_expr(e.get("expr")),
                               "var": (e.get("var") or "").strip(), "unit": e.get("unit", ""),
@@ -191,7 +215,10 @@ def convert(doc):
 def build_lua(doc):
     data = convert(doc)
     src = RUNTIME.read_text()
-    return src.replace("--[[DOC]]", "DOC = " + lua_val(data), 1)
+    # The editor writes ᴇ (U+1D07) for ×10^; the calculator's own exponent sign is U+F000:
+    # its font draws only that one and its CAS rejects U+1D07 as a syntax error.
+    doc_src = lua_val(data).replace("ᴇ", "")
+    return src.replace("--[[DOC]]", "DOC = " + doc_src, 1)
 
 
 def build_tns(doc):

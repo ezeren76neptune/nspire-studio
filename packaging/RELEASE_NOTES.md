@@ -1,8 +1,17 @@
-First release of **Nspire Studio**: make notes for your TI-Nspire CX / CX II on your computer and send them over USB.
+**Nspire Studio 1.1.0**: make notes for your TI-Nspire CX / CX II on your computer and send them over USB.
 
-- Tabs, text, headings, typeset LaTeX equations, images and graphs
-- Live input/output calculators that use the calculator's own math engine
-- A pixel-accurate live calculator view, a file browser and screenshots
+### New
+- **Fill-in equations**: an equation with a box for each variable. Fill in every box but one and the calculator solves for the empty one.
+- **List inputs**: type numbers with commas and use them as a list, like `mean(z)` or `sum(z^2)`.
+- **Menu key** on the calculator jumps to any tab or heading.
+- **Graphs** can pick their y-range automatically.
+- More LaTeX commands work in equations, such as `\color`.
+
+### Changed
+- Outputs and graphs update when you pause typing, so typing on the calculator doesn't lag.
+- The document's angle mode is always set, so radian documents no longer pick up the calculator's degree default.
+
+Documents you already sent to the calculator need to be sent again to get these changes.
 
 ### Downloads
 | System | File |

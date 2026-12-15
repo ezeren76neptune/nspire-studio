@@ -21,6 +21,10 @@ typeset equations, images, graphs and live calculators. Then send them to the ca
 - **Inputs and outputs**: labelled variables you type into on the calculator, and outputs
   (formulas like `m*acc`) that recompute instantly using the calculator's own math engine.
   Name an output to use it in later outputs and graphs. On CAS models `solve()` and exact answers work too.
+- **Fill-in equations**: an equation with a labelled box per variable (with unit and a short note).
+  Fill every box but one and the empty one is solved for with the calculator's `solve()` / `nSolve()`.
+- **List inputs**: type numbers with commas and use them as a calculator list (`mean(z)`, `sum(z^2)`…).
+- **Menu key** on the calculator jumps to any tab or heading, handy in long documents.
 - **Live calculator view**: a pixel-accurate replica of the calculator screen that updates as you
   edit. Click it to switch tabs, scroll, and type into inputs exactly like on the calculator.
   It warns you when a tab name is cut off or an equation had to be shrunk.
@@ -71,8 +75,9 @@ the **WinUSB** driver on the calculator:
 4. Choose a folder and file name and press **Send to calculator**.
 5. On the calculator: *Home → Browse*, open the folder and the file.
 
-**On the calculator:** ◀ ▶ switch tabs · ▲ ▼ scroll · `tab` next input · type a value · `del` erases ·
-`clear` empties the field. Outputs and graphs update as you type.
+**On the calculator:** ◀ ▶ switch tabs · ▲ ▼ scroll · `menu` jump to a heading · `tab` next input ·
+type a value · `del` erases · `clear` empties the field. Outputs, graphs and fill-in equations update
+when you pause typing.
 
 ### Inputs, outputs and formulas
 
@@ -87,8 +92,18 @@ formulas in calculator syntax that use those names:
 | π | `pi` or `π` |
 | CAS only | `solve(F=m*a,a)`, exact results (tick *Exact result*) |
 
+Tick *List of numbers* on an input to type values like `3004,3012,3007` and get a calculator list.
+
 Set *Decimal places* to round the answer, and *Save result as* to reuse it, e.g. an output
 `vf = v0+acc*tt` lets a later output use `vf^2/2` and a graph plot `vf*x`.
+
+### Fill-in equations
+
+Write the equation in calculator syntax with one name per variable, e.g. `b=(4*w*rp/(π*l*ep))^(1/2)`,
+then give each variable a label (`R'`), unit and a short note (*Add from equation* fills in the names).
+On the calculator, clear the box you want and fill the rest: the answer appears under the boxes.
+Tick *>0* to keep only positive roots. Names are case-insensitive on the calculator, so `W` and `w`
+are the same variable. Each fill-in equation has its own variables, separate from inputs and outputs.
 
 ### Files
 

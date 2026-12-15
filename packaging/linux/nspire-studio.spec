@@ -36,5 +36,8 @@ udevadm control --reload-rules >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=usb --attr-match=idVendor=0451 >/dev/null 2>&1 || :
 
 %changelog
+* Tue Dec 15 2026 ezeren76neptune <150636453+ezeren76neptune@users.noreply.github.com> - 1.1.0-1
+- Fill-in equations, list inputs, menu-key jumps, automatic graph y-range
+
 * Fri Oct 23 2026 ezeren76neptune <150636453+ezeren76neptune@users.noreply.github.com> - 1.0.0-1
 - First release
