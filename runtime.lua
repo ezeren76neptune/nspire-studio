@@ -295,17 +295,17 @@ local function solveFor(e)
   for _, try in ipairs(tries) do
     local res = try()
     local vals = solutions(res)
+    if vals and tgt.pos then
+      local p = {}
+      for _, v in ipairs(vals) do if v > 0 then p[#p + 1] = v end end
+      vals = p
+    end
     if vals and #vals > 0 then
-      if tgt.pos then
-        local p = {}
-        for _, v in ipairs(vals) do if v > 0 then p[#p + 1] = v end end
-        if #p > 0 then vals = p end
-      end
       local parts = {}
       for i = 1, math.min(#vals, 3) do parts[i] = fmtSig(vals[i], e.digits) end
       return { var = tgt, text = table.concat(parts, " or ") }
     end
-    if res and res ~= "false" then last = res end
+    if res and not vals then last = res end
   end
   return { msg = "No solution" .. (last and (": " .. last) or "") }
 end

@@ -1,4 +1,11 @@
-**Nspire Studio 1.1.0**: make notes for your TI-Nspire CX / CX II on your computer and send them over USB.
+**Nspire Studio 1.1.1**: make notes for your TI-Nspire CX / CX II on your computer and send them over USB.
+
+### Fixed
+- Fill-in equations with *>0* ticked no longer show a negative answer when there is no positive one. For example, `x+2=0` now says "No solution". Thanks to the Reddit user who reported it.
+
+Send your documents to the calculator again after updating to get the fix.
+
+## Also new since 1.0.0
 
 ### New
 - **Fill-in equations**: an equation with a box for each variable. Fill in every box but one and the calculator solves for the empty one.
@@ -10,8 +17,6 @@
 ### Changed
 - Outputs and graphs update when you pause typing, so typing on the calculator doesn't lag.
 - The document's angle mode is always set, so radian documents no longer pick up the calculator's degree default.
-
-Documents you already sent to the calculator need to be sent again to get these changes.
 
 ### Downloads
 | System | File |

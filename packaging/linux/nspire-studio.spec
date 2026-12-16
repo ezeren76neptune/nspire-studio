@@ -36,6 +36,9 @@ udevadm control --reload-rules >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=usb --attr-match=idVendor=0451 >/dev/null 2>&1 || :
 
 %changelog
+* Wed Dec 16 2026 ezeren76neptune <150636453+ezeren76neptune@users.noreply.github.com> - 1.1.1-1
+- Fill-in equations: never show a negative answer when >0 is ticked
+
 * Tue Dec 15 2026 ezeren76neptune <150636453+ezeren76neptune@users.noreply.github.com> - 1.1.0-1
 - Fill-in equations, list inputs, menu-key jumps, automatic graph y-range
 
